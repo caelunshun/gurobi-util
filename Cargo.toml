@@ -1,0 +1,11 @@
+[package]
+name = "gurobi-util"
+version = "0.1.0"
+edition = "2024"
+description = "High-level Rust model builder for solving Gurobi models through gurobi_cl"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde_json = "1.0"
+tempfile = "3.15"
+thiserror = "2.0"
