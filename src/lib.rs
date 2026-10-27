@@ -1,8 +1,8 @@
 //! High-level optimization model construction with solving through `gurobi_cl`.
 //!
 //! Expressions support arithmetic, products, `abs`, `min`, `max`, numeric
-//! comparisons, and conditional selection. Comparison expressions are numeric
-//! zero/one values. Models can be lowered to a pure MILP formulation or to a
+//! comparisons, logical operations, and conditional selection. Comparison and
+//! logical expressions are numeric zero/one values. Models can be lowered to a
 //! native Gurobi quadratic/general-constraint formulation.
 //!
 //! This crate emits Gurobi's free-format MPS extensions and requires Gurobi 12
@@ -62,5 +62,19 @@ mod tests {
         model.minimize(x * x).unwrap();
         let mps = mps::to_mps(&model, &LoweringConfig::new(LoweringMode::NativeMinlp)).unwrap();
         assert!(mps.contains("QUADOBJ"));
+    }
+
+    #[test]
+    fn expression_logical_operations() {
+        let a = Expr::constant(0.0);
+        let b = Expr::constant(1.0);
+
+        assert_eq!(format!("{:?}", a.clone().and(b.clone())), "min(0.0, 1.0)");
+        assert_eq!(format!("{:?}", a.clone().or(b.clone())), "max(0.0, 1.0)");
+        assert_eq!(format!("{:?}", a.clone().xor(b.clone())), "Ne(0.0, 1.0)");
+
+        assert_eq!(format!("{:?}", a.clone() & b.clone()), "min(0.0, 1.0)");
+        assert_eq!(format!("{:?}", a.clone() | b.clone()), "max(0.0, 1.0)");
+        assert_eq!(format!("{:?}", a ^ b), "Ne(0.0, 1.0)");
     }
 }

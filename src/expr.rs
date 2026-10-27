@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    ops::{Add, Mul, Neg, Sub},
+    ops::{Add, BitAnd, BitOr, BitXor, Mul, Neg, Sub},
     sync::Arc,
 };
 
@@ -22,6 +22,14 @@ impl Variable {
     pub fn ne<E: Into<Expr>>(self, rhs: E) -> Expr {
         Expr::from(self).ne(rhs)
     }
+    /// Tests exact equality of bounded integer expressions.
+    pub fn discrete_eq<E: Into<Expr>>(self, rhs: E) -> Expr {
+        Expr::from(self).discrete_eq(rhs)
+    }
+    /// Tests exact inequality of bounded integer expressions.
+    pub fn discrete_ne<E: Into<Expr>>(self, rhs: E) -> Expr {
+        Expr::from(self).discrete_ne(rhs)
+    }
     pub fn le<E: Into<Expr>>(self, rhs: E) -> Expr {
         Expr::from(self).le(rhs)
     }
@@ -41,6 +49,8 @@ pub struct Expr(pub(crate) Arc<Node>);
 pub(crate) enum Comparison {
     Eq,
     Ne,
+    DiscreteEq,
+    DiscreteNe,
     Le,
     Ge,
 }
@@ -97,6 +107,33 @@ impl Expr {
     pub fn ne<E: Into<Expr>>(self, rhs: E) -> Self {
         Self(Arc::new(Node::Compare(Comparison::Ne, self, rhs.into())))
     }
+
+    /// Returns a zero/one expression that is one exactly when two bounded
+    /// integer expressions are equal.
+    ///
+    /// Unlike [`Expr::eq`], this comparison has no tolerance. Lowering fails
+    /// if either operand is not provably integer or does not have finite lower
+    /// and upper bounds.
+    pub fn discrete_eq<E: Into<Expr>>(self, rhs: E) -> Self {
+        Self(Arc::new(Node::Compare(
+            Comparison::DiscreteEq,
+            self,
+            rhs.into(),
+        )))
+    }
+
+    /// Returns a zero/one expression that is one exactly when two bounded
+    /// integer expressions are unequal.
+    ///
+    /// Lowering has the same operand requirements as [`Expr::discrete_eq`].
+    pub fn discrete_ne<E: Into<Expr>>(self, rhs: E) -> Self {
+        Self(Arc::new(Node::Compare(
+            Comparison::DiscreteNe,
+            self,
+            rhs.into(),
+        )))
+    }
+
     pub fn le<E: Into<Expr>>(self, rhs: E) -> Self {
         Self(Arc::new(Node::Compare(Comparison::Le, self, rhs.into())))
     }
@@ -116,6 +153,21 @@ impl Expr {
 
     pub fn logical_not(self) -> Self {
         1.0 - self
+    }
+
+    /// Logical conjunction of two zero/one expressions.
+    pub fn and<E: Into<Expr>>(self, rhs: E) -> Self {
+        Expr::min([self, rhs.into()])
+    }
+
+    /// Logical disjunction of two zero/one expressions.
+    pub fn or<E: Into<Expr>>(self, rhs: E) -> Self {
+        Expr::max([self, rhs.into()])
+    }
+
+    /// Logical exclusive disjunction of two zero/one expressions.
+    pub fn xor<E: Into<Expr>>(self, rhs: E) -> Self {
+        self.ne(rhs)
     }
 
     pub fn all<I, E>(expressions: I) -> Self
@@ -257,6 +309,24 @@ impl std::ops::Not for Expr {
     type Output = Expr;
     fn not(self) -> Expr {
         self.logical_not()
+    }
+}
+impl<T: Into<Expr>> BitAnd<T> for Expr {
+    type Output = Expr;
+    fn bitand(self, rhs: T) -> Expr {
+        self.and(rhs)
+    }
+}
+impl<T: Into<Expr>> BitOr<T> for Expr {
+    type Output = Expr;
+    fn bitor(self, rhs: T) -> Expr {
+        self.or(rhs)
+    }
+}
+impl<T: Into<Expr>> BitXor<T> for Expr {
+    type Output = Expr;
+    fn bitxor(self, rhs: T) -> Expr {
+        self.xor(rhs)
     }
 }
 impl<T: Into<Expr>> Add<T> for Variable {

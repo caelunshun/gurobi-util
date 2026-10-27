@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     fmt::Display,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use crate::{Error, LoweringConfig, LoweringMode, Model, Result, Variable, mps::lower_and_write};
@@ -14,6 +14,11 @@ pub struct SolverConfig {
     pub lowering: LoweringConfig,
     pub parameters: Vec<(String, String)>,
     pub work_directory: Option<PathBuf>,
+    /// Forward `gurobi_cl`'s output directly to this process's stdout and stderr.
+    ///
+    /// When enabled, [`Solution::stdout`] and [`Solution::stderr`] are empty,
+    /// as the child process's output is not captured.
+    pub forward_output: bool,
 }
 impl Default for SolverConfig {
     fn default() -> Self {
@@ -22,6 +27,7 @@ impl Default for SolverConfig {
             lowering: LoweringConfig::default(),
             parameters: vec![],
             work_directory: None,
+            forward_output: false,
         }
     }
 }
@@ -61,6 +67,12 @@ impl SolverConfig {
     /// deleted temporary directory. Useful for inspecting the exact MPS.
     pub fn work_directory(mut self, path: impl Into<PathBuf>) -> Self {
         self.work_directory = Some(path.into());
+        self
+    }
+    /// Configure whether `gurobi_cl`'s stdout and stderr are forwarded to the
+    /// host process. Output is captured in the returned solution by default.
+    pub fn forward_output(mut self, forward: bool) -> Self {
+        self.forward_output = forward;
         self
     }
 }
@@ -206,6 +218,9 @@ fn solve(model: &Model, config: &SolverConfig) -> Result<Solution> {
     let mut result_arg = OsString::from("ResultFile=");
     result_arg.push(&result_path);
     command.arg(result_arg).arg(&model_path);
+    if config.forward_output {
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     let output = command.output().map_err(|source| Error::SolverLaunch {
         executable: config.executable.clone(),
         source,

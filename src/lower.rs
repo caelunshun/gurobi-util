@@ -651,6 +651,24 @@ impl Lowerer<'_> {
         lhs: &Expr,
         rhs: &Expr,
     ) -> Result<Affine> {
+        if matches!(op, Comparison::DiscreteEq | Comparison::DiscreteNe) {
+            let lhs_bounds = self.bounds(lhs)?;
+            if !lhs_bounds.integer || !lhs_bounds.lo.is_finite() || !lhs_bounds.hi.is_finite() {
+                return Err(Error::NonDiscreteComparisonOperand(lhs.clone()));
+            }
+            let rhs_bounds = self.bounds(rhs)?;
+            if !rhs_bounds.integer || !rhs_bounds.lo.is_finite() || !rhs_bounds.hi.is_finite() {
+                return Err(Error::NonDiscreteComparisonOperand(rhs.clone()));
+            }
+
+            let d = self.lower_expr(lhs)?.sub(self.lower_expr(rhs)?);
+            let equal = self.discrete_equality_binary(d);
+            return Ok(if op == Comparison::DiscreteNe {
+                Affine::constant(1.0).sub(equal)
+            } else {
+                equal
+            });
+        }
         if op == Comparison::Ne {
             let eq_expr = Expr(std::sync::Arc::new(Node::Compare(
                 Comparison::Eq,
@@ -733,6 +751,42 @@ impl Lowerer<'_> {
             Comparison::Ge => self.comparison_binary(d, RowSense::Ge, -tol),
             _ => unreachable!(),
         })
+    }
+
+    /// Partition the integer difference into exactly one of zero, positive,
+    /// and negative. The returned binary selects the zero partition.
+    fn discrete_equality_binary(&mut self, difference: Affine) -> Affine {
+        let equal = self.new_var(VarType::Binary, 0.0, 1.0, "deq");
+        let positive = self.new_var(VarType::Binary, 0.0, 1.0, "dpos");
+        let negative = self.new_var(VarType::Binary, 0.0, 1.0, "dneg");
+
+        self.add_affine_row(
+            Affine::variable(equal)
+                .add(Affine::variable(positive))
+                .add(Affine::variable(negative)),
+            RowSense::Eq,
+            1.0,
+            None,
+        );
+        self.add_affine_row(
+            difference.clone(),
+            RowSense::Eq,
+            0.0,
+            Some((equal, true)),
+        );
+        self.add_affine_row(
+            difference.clone(),
+            RowSense::Ge,
+            1.0,
+            Some((positive, true)),
+        );
+        self.add_affine_row(
+            difference,
+            RowSense::Le,
+            -1.0,
+            Some((negative, true)),
+        );
+        Affine::variable(equal)
     }
 
     fn comparison_binary(

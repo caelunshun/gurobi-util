@@ -26,6 +26,8 @@ pub enum Error {
     },
     #[error("select condition is not provably Boolean: {0:?}")]
     NonBooleanCondition(crate::Expr),
+    #[error("discrete comparison operand is not a bounded integer expression: {0:?}")]
+    NonDiscreteComparisonOperand(crate::Expr),
     #[error("model has no objective")]
     MissingObjective,
     #[error("failed to write model or solver files: {0}")]
