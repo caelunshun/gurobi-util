@@ -78,3 +78,99 @@ fn solves_native_quadratic_model() -> Result<()> {
     assert!((solution.objective_value().unwrap() - 2.0 * 6.0_f64.sqrt()).abs() < 1e-5);
     Ok(())
 }
+
+fn both_modes() -> [LoweringMode; 2] {
+    [LoweringMode::Milp, LoweringMode::NativeMinlp]
+}
+
+#[test]
+fn pwl_expression_interpolates_in_both_modes() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let points = [(0.0, 0.0), (1.0, 1.0), (2.0, 4.0), (3.0, 9.0)];
+    for mode in both_modes() {
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::continuous().bounds(-5.0, 5.0))?;
+        let y = Expr::pwl(x, points);
+        model.add_ge(x, 1.5)?;
+        model.minimize(y)?;
+        let solution = Solver::new()
+            .config(SolverConfig::new().lowering_mode(mode))
+            .solve(&model)?;
+        assert_eq!(solution.status(), SolveStatus::Optimal, "{mode:?}");
+        assert!(
+            (solution.objective_value().unwrap() - 2.5).abs() < 1e-6,
+            "{mode:?}"
+        );
+        assert!((solution.value(x)? - 1.5).abs() < 1e-6, "{mode:?}");
+
+        // Maximizing must respect the clamp to the last breakpoint.
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::continuous().bounds(-5.0, 5.0))?;
+        model.maximize(Expr::pwl(x, points) + 0.0)?;
+        let solution = Solver::new()
+            .config(SolverConfig::new().lowering_mode(mode))
+            .solve(&model)?;
+        assert!(
+            (solution.objective_value().unwrap() - 9.0).abs() < 1e-6,
+            "{mode:?}"
+        );
+        assert!((solution.value(x)? - 3.0).abs() < 1e-6, "{mode:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sos2_restricts_support_in_both_modes() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    // Maximize a + c subject to a + b + c <= 1, with {a, b, c} SOS2: a and c
+    // cannot both be nonzero, so the optimum is 1 rather than 2 * 0.5.
+    for mode in both_modes() {
+        let mut model = Model::unnamed();
+        let a = model.add_var(Var::continuous().bounds(0.0, 1.0))?;
+        let b = model.add_var(Var::continuous().bounds(0.0, 1.0))?;
+        let c = model.add_var(Var::continuous().bounds(0.0, 1.0))?;
+        model.add_le(a + b + c, 1.0)?;
+        model.add_le(a, 0.6)?;
+        model.add_le(c, 0.6)?;
+        model.add_sos(SosType::Type2, [(a, 1.0), (b, 2.0), (c, 3.0)])?;
+        model.maximize(a + c)?;
+        let solution = Solver::new()
+            .config(SolverConfig::new().lowering_mode(mode))
+            .solve(&model)?;
+        assert_eq!(solution.status(), SolveStatus::Optimal, "{mode:?}");
+        assert!(
+            (solution.objective_value().unwrap() - 0.6).abs() < 1e-6,
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sos1_allows_single_nonzero_in_both_modes() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    for mode in both_modes() {
+        let mut model = Model::unnamed();
+        let a = model.add_var(Var::continuous().bounds(0.0, 2.0))?;
+        let b = model.add_var(Var::continuous().bounds(0.0, 3.0))?;
+        model.add_sos(SosType::Type1, [(a, 1.0), (b, 2.0)])?;
+        model.maximize(a + b)?;
+        let solution = Solver::new()
+            .config(SolverConfig::new().lowering_mode(mode))
+            .solve(&model)?;
+        assert!(
+            (solution.objective_value().unwrap() - 3.0).abs() < 1e-6,
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
 use std::{fmt::Write as _, io::Write, path::Path};
 
 use crate::{
-    ObjectiveSense, Result, VarType,
+    ObjectiveSense, Result, SosType, VarType,
     lower::{GeneralConstraint, LowModel, LoweringConfig, Quadratic, RowSense, lower},
 };
 
@@ -153,6 +153,20 @@ fn write_low(model: &LowModel) -> String {
         }
     }
 
+    if !model.sos.is_empty() {
+        writeln!(out, "SOS").unwrap();
+        for sos in &model.sos {
+            let kind = match sos.kind {
+                SosType::Type1 => "S1",
+                SosType::Type2 => "S2",
+            };
+            writeln!(out, " {kind} {}", sos.name).unwrap();
+            for &(v, w) in &sos.members {
+                writeln!(out, "    {} {}", model.vars[v].name, number(w)).unwrap();
+            }
+        }
+    }
+
     if !model.objective.terms.is_empty() {
         writeln!(out, "QUADOBJ").unwrap();
         for (&(i, j), &coefficient) in &model.objective.terms {
@@ -233,6 +247,17 @@ fn write_low(model: &LowModel) -> String {
                     writeln!(out, " {kind} {name}\n    {}", model.vars[*result].name).unwrap();
                     for operand in operands {
                         writeln!(out, "    {}", model.vars[*operand].name).unwrap();
+                    }
+                }
+                GeneralConstraint::Pwl { name, x, y, points } => {
+                    writeln!(
+                        out,
+                        " PWL {name}\n    {} {}",
+                        model.vars[*x].name, model.vars[*y].name
+                    )
+                    .unwrap();
+                    for &(px, py) in points {
+                        writeln!(out, "    {} {}", number(px), number(py)).unwrap();
                     }
                 }
             }

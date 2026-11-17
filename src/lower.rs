@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
-    Comparison, Constraint, Error, Expr, Model, Node, ObjectiveSense, Relation, Result, VarType,
+    Comparison, Constraint, Error, Expr, Model, Node, ObjectiveSense, Relation, Result, SosType,
+    VarType,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +189,18 @@ pub(crate) enum GeneralConstraint {
         result: usize,
         operands: Vec<usize>,
     },
+    Pwl {
+        name: String,
+        x: usize,
+        y: usize,
+        points: Vec<(f64, f64)>,
+    },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct LowSos {
+    pub name: String,
+    pub kind: SosType,
+    pub members: Vec<(usize, f64)>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct LowModel {
@@ -196,6 +209,7 @@ pub(crate) struct LowModel {
     pub vars: Vec<LowVar>,
     pub rows: Vec<LowRow>,
     pub general: Vec<GeneralConstraint>,
+    pub sos: Vec<LowSos>,
     pub sense: ObjectiveSense,
     pub objective: Quadratic,
 }
@@ -246,6 +260,7 @@ pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> 
         vars,
         rows: vec![],
         general: vec![],
+        sos: vec![],
         sense: *sense,
         objective: Quadratic::default(),
     };
@@ -265,6 +280,9 @@ pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> 
     };
     for constraint in &model.constraints {
         this.lower_constraint(constraint)?;
+    }
+    for sos in &model.sos {
+        this.lower_sos(sos.kind, &sos.members)?;
     }
     this.low.objective = if config.mode == LoweringMode::NativeMinlp {
         if let Some(q) = this.try_quadratic(objective)? {
@@ -419,6 +437,15 @@ impl Lowerer<'_> {
                     integer: a.integer && b.integer,
                 }
             }
+            Node::Pwl(x, points) => {
+                self.bounds(x)?;
+                validate_pwl(points)?;
+                Bounds {
+                    lo: points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+                    hi: points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+                    integer: false,
+                }
+            }
         };
         self.bounds_cache.insert(expr.ptr(), (expr.clone(), b));
         Ok(b)
@@ -525,6 +552,7 @@ impl Lowerer<'_> {
             Node::Max(xs) => self.lower_minmax(expr, xs, true)?,
             Node::Compare(op, a, b) => self.lower_comparison(expr, *op, a, b)?,
             Node::Select(c, a, b) => self.lower_select(expr, c, a, b)?,
+            Node::Pwl(x, points) => self.lower_pwl(expr, x, points)?,
         };
         self.expr_cache
             .insert(expr.ptr(), (expr.clone(), result.clone()));
@@ -768,24 +796,14 @@ impl Lowerer<'_> {
             1.0,
             None,
         );
-        self.add_affine_row(
-            difference.clone(),
-            RowSense::Eq,
-            0.0,
-            Some((equal, true)),
-        );
+        self.add_affine_row(difference.clone(), RowSense::Eq, 0.0, Some((equal, true)));
         self.add_affine_row(
             difference.clone(),
             RowSense::Ge,
             1.0,
             Some((positive, true)),
         );
-        self.add_affine_row(
-            difference,
-            RowSense::Le,
-            -1.0,
-            Some((negative, true)),
-        );
+        self.add_affine_row(difference, RowSense::Le, -1.0, Some((negative, true)));
         Affine::variable(equal)
     }
 
@@ -852,6 +870,149 @@ impl Lowerer<'_> {
             Some((cv, false)),
         );
         Ok(Affine::variable(z))
+    }
+
+    fn lower_pwl(&mut self, whole: &Expr, x: &Expr, points: &[(f64, f64)]) -> Result<Affine> {
+        validate_pwl(points)?;
+        let xa = self.lower_expr(x)?;
+        let xb = self.bounds(x)?;
+        let (x_first, x_last) = (points[0].0, points[points.len() - 1].0);
+        if let Some(v) = xa.as_constant() {
+            return Ok(Affine::constant(eval_pwl(points, v.clamp(x_first, x_last))));
+        }
+        let bounds = self.bounds(whole)?;
+        if self.config.mode == LoweringMode::NativeMinlp {
+            let xv = self.materialize(xa.clone(), xb, "arg");
+            if xb.lo < x_first {
+                self.add_affine_row(xa.clone(), RowSense::Ge, x_first, None);
+            }
+            if xb.hi > x_last {
+                self.add_affine_row(xa, RowSense::Le, x_last, None);
+            }
+            let y = self.new_var(VarType::Continuous, bounds.lo, bounds.hi, "pwl");
+            let name = self.fresh_name("gc", false);
+            self.low.general.push(GeneralConstraint::Pwl {
+                name,
+                x: xv,
+                y,
+                points: points.to_vec(),
+            });
+            return Ok(Affine::variable(y));
+        }
+        // Convex-combination formulation: one weight per breakpoint and one
+        // binary per segment; only the two weights adjacent to the chosen
+        // segment may be nonzero.
+        let n = points.len();
+        let weights: Vec<usize> = (0..n)
+            .map(|_| self.new_var(VarType::Continuous, 0.0, 1.0, "pwlw"))
+            .collect();
+        let segments: Vec<usize> = (0..n - 1)
+            .map(|_| self.new_var(VarType::Binary, 0.0, 1.0, "pwls"))
+            .collect();
+        let sum = |vars: &[usize]| {
+            vars.iter()
+                .fold(Affine::constant(0.0), |a, &v| a.add(Affine::variable(v)))
+        };
+        self.add_affine_row(sum(&weights), RowSense::Eq, 1.0, None);
+        self.add_affine_row(sum(&segments), RowSense::Eq, 1.0, None);
+        for (i, &w) in weights.iter().enumerate() {
+            let mut adjacent = Vec::new();
+            if i > 0 {
+                adjacent.push(segments[i - 1]);
+            }
+            if i < n - 1 {
+                adjacent.push(segments[i]);
+            }
+            self.add_affine_row(
+                Affine::variable(w).sub(sum(&adjacent)),
+                RowSense::Le,
+                0.0,
+                None,
+            );
+        }
+        let mut x_comb = Affine::constant(0.0);
+        let mut y_comb = Affine::constant(0.0);
+        for (&w, &(px, py)) in weights.iter().zip(points) {
+            x_comb = x_comb.add(Affine::variable(w).scale(px));
+            y_comb = y_comb.add(Affine::variable(w).scale(py));
+        }
+        self.add_affine_row(xa.sub(x_comb), RowSense::Eq, 0.0, None);
+        let y = self.new_var(VarType::Continuous, bounds.lo, bounds.hi, "pwl");
+        self.add_affine_row(Affine::variable(y).sub(y_comb), RowSense::Eq, 0.0, None);
+        Ok(Affine::variable(y))
+    }
+
+    fn lower_sos(&mut self, kind: SosType, members: &[(crate::Variable, f64)]) -> Result<()> {
+        if self.config.mode == LoweringMode::NativeMinlp {
+            let name = self.fresh_name("sos", false);
+            self.low.sos.push(LowSos {
+                name,
+                kind,
+                members: members.iter().map(|&(v, w)| (v.index(), w)).collect(),
+            });
+            return Ok(());
+        }
+        let n = members.len();
+        if n == 0 {
+            return Ok(());
+        }
+        for &(v, _) in members {
+            let var = &self.low.vars[v.index()];
+            if !var.lower.is_finite() || !var.upper.is_finite() {
+                return Err(Error::InvalidSos(format!(
+                    "MILP lowering requires finite bounds on SOS member `{}`",
+                    var.name
+                )));
+            }
+        }
+        // SOS1: one binary per member. SOS2: one binary per adjacent pair.
+        let slots = match kind {
+            SosType::Type1 => n,
+            SosType::Type2 => n.saturating_sub(1).max(1),
+        };
+        let selectors: Vec<usize> = (0..slots)
+            .map(|_| self.new_var(VarType::Binary, 0.0, 1.0, "soss"))
+            .collect();
+        let total = selectors
+            .iter()
+            .fold(Affine::constant(0.0), |a, &v| a.add(Affine::variable(v)));
+        self.add_affine_row(total, RowSense::Le, 1.0, None);
+        for (i, &(v, _)) in members.iter().enumerate() {
+            let allowed: Vec<usize> = match kind {
+                SosType::Type1 => vec![selectors[i]],
+                SosType::Type2 if n == 1 => vec![selectors[0]],
+                SosType::Type2 => {
+                    let mut a = Vec::new();
+                    if i > 0 {
+                        a.push(selectors[i - 1]);
+                    }
+                    if i < n - 1 {
+                        a.push(selectors[i]);
+                    }
+                    a
+                }
+            };
+            let (lo, hi) = {
+                let var = &self.low.vars[v.index()];
+                (var.lower, var.upper)
+            };
+            let gate = allowed
+                .iter()
+                .fold(Affine::constant(0.0), |a, &s| a.add(Affine::variable(s)));
+            let x = Affine::variable(v.index());
+            if hi > 0.0 {
+                self.add_affine_row(
+                    x.clone().sub(gate.clone().scale(hi)),
+                    RowSense::Le,
+                    0.0,
+                    None,
+                );
+            }
+            if lo < 0.0 {
+                self.add_affine_row(x.sub(gate.scale(lo)), RowSense::Ge, 0.0, None);
+            }
+        }
+        Ok(())
     }
 
     fn boolean_var(&mut self, a: Affine) -> usize {
@@ -1001,6 +1162,39 @@ impl Lowerer<'_> {
             None => None,
         })
     }
+}
+
+fn validate_pwl(points: &[(f64, f64)]) -> Result<()> {
+    if points.len() < 2 {
+        return Err(Error::InvalidPwl(
+            "at least two breakpoints are required".into(),
+        ));
+    }
+    for &(x, y) in points {
+        finite(x, "PWL breakpoint")?;
+        finite(y, "PWL breakpoint")?;
+    }
+    if points.windows(2).any(|w| w[1].0 < w[0].0) {
+        return Err(Error::InvalidPwl(
+            "breakpoint x values must be non-decreasing".into(),
+        ));
+    }
+    if points[0].0 == points[points.len() - 1].0 {
+        return Err(Error::InvalidPwl(
+            "breakpoints must span a nonempty range".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn eval_pwl(points: &[(f64, f64)], x: f64) -> f64 {
+    for w in points.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if x <= x1 && x1 > x0 {
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    points[points.len() - 1].1
 }
 
 fn finite(value: f64, context: &'static str) -> Result<()> {

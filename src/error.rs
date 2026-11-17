@@ -28,6 +28,10 @@ pub enum Error {
     NonBooleanCondition(crate::Expr),
     #[error("discrete comparison operand is not a bounded integer expression: {0:?}")]
     NonDiscreteComparisonOperand(crate::Expr),
+    #[error("invalid special ordered set: {0}")]
+    InvalidSos(String),
+    #[error("invalid piecewise-linear function: {0}")]
+    InvalidPwl(String),
     #[error("model has no objective")]
     MissingObjective,
     #[error("failed to write model or solver files: {0}")]

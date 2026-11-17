@@ -39,6 +39,9 @@ impl Variable {
     pub fn select<A: Into<Expr>, B: Into<Expr>>(self, a: A, b: B) -> Expr {
         Expr::from(self).select(a, b)
     }
+    pub fn pwl<I: IntoIterator<Item = (f64, f64)>>(self, points: I) -> Expr {
+        Expr::pwl(self, points)
+    }
 }
 
 /// A cheap-to-clone high-level expression DAG.
@@ -67,6 +70,7 @@ pub(crate) enum Node {
     Max(Vec<Expr>),
     Compare(Comparison, Expr, Expr),
     Select(Expr, Expr, Expr),
+    Pwl(Expr, Arc<[(f64, f64)]>),
 }
 
 impl Expr {
@@ -149,6 +153,17 @@ impl Expr {
             if_nonzero.into(),
             otherwise.into(),
         )))
+    }
+
+    /// Univariate piecewise-linear function of `x` through `points`, given as
+    /// `(x, y)` pairs with non-decreasing `x`. Repeating an `x` value encodes a
+    /// jump. Lowering restricts `x` to the first/last breakpoint.
+    pub fn pwl<E, I>(x: E, points: I) -> Self
+    where
+        E: Into<Expr>,
+        I: IntoIterator<Item = (f64, f64)>,
+    {
+        Self(Arc::new(Node::Pwl(x.into(), points.into_iter().collect())))
     }
 
     pub fn logical_not(self) -> Self {
@@ -241,6 +256,14 @@ impl fmt::Debug for Expr {
                     node(a, f)?;
                     write!(f, ", ")?;
                     node(b, f)?;
+                    write!(f, ")")
+                }
+                Node::Pwl(x, points) => {
+                    write!(f, "pwl(")?;
+                    node(x, f)?;
+                    for (px, py) in points.iter() {
+                        write!(f, ", ({px:?}, {py:?})")?;
+                    }
                     write!(f, ")")
                 }
                 Node::Select(c, a, b) => {

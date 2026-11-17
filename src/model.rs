@@ -92,6 +92,29 @@ impl Constraint {
     }
 }
 
+/// Special ordered set type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SosType {
+    /// At most one member is nonzero.
+    Type1,
+    /// At most two members are nonzero, and they must be adjacent in weight order.
+    Type2,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sos {
+    pub(crate) kind: SosType,
+    pub(crate) members: Vec<(Variable, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SosId(pub(crate) usize);
+impl SosId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectiveSense {
     Minimize,
@@ -111,6 +134,7 @@ pub struct Model {
     pub(crate) name: Option<String>,
     pub(crate) vars: Vec<Var>,
     pub(crate) constraints: Vec<Constraint>,
+    pub(crate) sos: Vec<Sos>,
     pub(crate) objective: Option<(ObjectiveSense, Expr)>,
 }
 
@@ -126,6 +150,7 @@ impl Model {
             name: None,
             vars: vec![],
             constraints: vec![],
+            sos: vec![],
             objective: None,
         }
     }
@@ -197,6 +222,43 @@ impl Model {
     }
     pub fn enforce<E: Into<Expr>>(&mut self, predicate: E) -> Result<ConstraintId> {
         self.add_constraint(Constraint::eq(predicate, 1.0))
+    }
+
+    /// Adds a special ordered set. Members are ordered by their weights, which
+    /// must be finite and distinct.
+    ///
+    /// Native lowering emits a Gurobi SOS constraint. MILP lowering uses
+    /// binary indicators and requires finite member bounds.
+    pub fn add_sos<I>(&mut self, kind: SosType, members: I) -> Result<SosId>
+    where
+        I: IntoIterator<Item = (Variable, f64)>,
+    {
+        let mut members: Vec<(Variable, f64)> = members.into_iter().collect();
+        for &(v, w) in &members {
+            if v.0 >= self.vars.len() {
+                return Err(Error::UnknownVariable {
+                    index: v.0,
+                    count: self.vars.len(),
+                });
+            }
+            if !w.is_finite() {
+                return Err(Error::NonFinite {
+                    context: "SOS weight",
+                    value: w,
+                });
+            }
+        }
+        members.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if members.windows(2).any(|w| w[0].1 == w[1].1) {
+            return Err(Error::InvalidSos("SOS weights must be distinct".into()));
+        }
+        let id = SosId(self.sos.len());
+        self.sos.push(Sos { kind, members });
+        Ok(id)
+    }
+
+    pub fn sos_count(&self) -> usize {
+        self.sos.len()
     }
 
     pub fn set_objective<E: Into<Expr>>(
