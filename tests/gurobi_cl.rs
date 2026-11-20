@@ -174,3 +174,89 @@ fn sos1_allows_single_nonzero_in_both_modes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hierarchical_objectives_with_mixed_senses_and_tolerance() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    // Maximizing x + y alone gives 4; the tolerance lets it degrade to 3 so
+    // that minimizing x - y can reach x = 0, y = 3.
+    for mode in both_modes() {
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::integer().bounds(0.0, 3.0))?;
+        let y = model.add_var(Var::integer().bounds(0.0, 3.0))?;
+        model.add_le(x + y, 4.0)?;
+        let total = model.add_objective(Objective::maximize(x + y).abs_tol(1.0))?;
+        let skew = model.add_objective(Objective::minimize(x - y + 5.0).with_name("skew"))?;
+        let distance = model.add_objective(Objective::minimize((x - 1.0).abs()))?;
+        let solution = Solver::new()
+            .config(SolverConfig::new().lowering_mode(mode))
+            .solve(&model)?;
+        assert_eq!(solution.status(), SolveStatus::Optimal, "{mode:?}");
+        assert_eq!(solution.objective_value(), None, "{mode:?}");
+        let value = |id| solution.objective_value_of(id).unwrap();
+        assert!((value(total) - 3.0).abs() < 1e-6, "{mode:?}");
+        assert!((value(skew) - 2.0).abs() < 1e-6, "{mode:?}");
+        assert!((value(distance) - 1.0).abs() < 1e-6, "{mode:?}");
+        assert!((solution.value(x)? - 0.0).abs() < 1e-6, "{mode:?}");
+        assert!((solution.value(y)? - 3.0).abs() < 1e-6, "{mode:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_priorities_blend_by_weight() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    // Blended objective: minimize x - 2 y subject to x + y >= 2, y <= x + 1.
+    // The optimum moves along y = x + 1 to the bound x = 3, y = 4.
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::continuous().bounds(0.0, 3.0))?;
+    let y = model.add_var(Var::continuous().bounds(0.0, 5.0))?;
+    model.add_ge(x + y, 2.0)?;
+    model.add_le(y, x + 1.0)?;
+    let cost = model.add_objective(Objective::minimize(x).priority(1))?;
+    let gain = model.add_objective(Objective::maximize(y).priority(1).weight(2.0))?;
+    let solution = Solver::new().solve(&model)?;
+    assert_eq!(solution.status(), SolveStatus::Optimal);
+    assert!((solution.objective_value_of(cost).unwrap() - 3.0).abs() < 1e-6);
+    assert!((solution.objective_value_of(gain).unwrap() - 4.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn single_added_objective_reports_its_value() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::continuous().bounds(0.0, 5.0))?;
+    model.add_ge(x, 2.0)?;
+    let objective = model.add_objective(Objective::maximize(x * 2.0 + 1.0))?;
+    let solution = Solver::new().solve(&model)?;
+    assert!((solution.objective_value().unwrap() - 11.0).abs() < 1e-6);
+    assert!((solution.objective_value_of(objective).unwrap() - 11.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn infeasible_multi_objective_reports_no_values() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::continuous().bounds(0.0, 1.0))?;
+    model.add_ge(x, 2.0)?;
+    let first = model.add_objective(Objective::minimize(x))?;
+    model.add_objective(Objective::maximize(x))?;
+    let solution = Solver::new().solve(&model)?;
+    assert_eq!(solution.status(), SolveStatus::Infeasible);
+    assert_eq!(solution.objective_value_of(first), None);
+    Ok(())
+}

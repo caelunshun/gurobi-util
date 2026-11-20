@@ -6,7 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::{Error, LoweringConfig, LoweringMode, Model, Result, Variable, mps::lower_and_write};
+use crate::{
+    Error, LoweringConfig, LoweringMode, Model, ObjectiveId, Result, Variable, mps::lower_and_write,
+};
 
 #[derive(Clone, Debug)]
 pub struct SolverConfig {
@@ -144,6 +146,7 @@ impl SolveStatus {
 pub struct Solution {
     status: SolveStatus,
     objective: Option<f64>,
+    objective_values: Vec<f64>,
     values: Vec<Option<f64>>,
     stdout: String,
     stderr: String,
@@ -153,8 +156,14 @@ impl Solution {
     pub fn status(&self) -> SolveStatus {
         self.status
     }
+    /// Objective value of a single-objective model. Gurobi reports no
+    /// combined value for multi-objective models; use [`Self::objective_value_of`].
     pub fn objective_value(&self) -> Option<f64> {
         self.objective
+    }
+    /// Value of one objective, in its own unweighted terms.
+    pub fn objective_value_of(&self, objective: ObjectiveId) -> Option<f64> {
+        self.objective_values.get(objective.index()).copied()
     }
     pub fn has_incumbent(&self) -> bool {
         self.values.iter().any(Option::is_some)
@@ -248,6 +257,16 @@ fn solve(model: &Model, config: &SolverConfig) -> Result<Solution> {
         .and_then(|v| v.as_i64())
         .ok_or_else(|| Error::InvalidSolution("missing numeric SolutionInfo.Status".into()))?;
     let objective = info.get("ObjVal").and_then(|v| v.as_f64());
+    let objective_values = match info.get("ObjNVal").and_then(|v| v.as_array()) {
+        Some(values) => values
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .ok_or_else(|| Error::InvalidSolution("non-numeric ObjNVal entry".into()))
+            })
+            .collect::<Result<_>>()?,
+        None => objective.into_iter().collect(),
+    };
     let returned: HashMap<&str, f64> = json
         .get("Vars")
         .and_then(|v| v.as_array())
@@ -262,6 +281,7 @@ fn solve(model: &Model, config: &SolverConfig) -> Result<Solution> {
     Ok(Solution {
         status: SolveStatus::from_code(status_code),
         objective,
+        objective_values,
         values,
         stdout,
         stderr,

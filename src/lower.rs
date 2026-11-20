@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
     Comparison, Constraint, Error, Expr, Model, Node, ObjectiveSense, Relation, Result, SosType,
-    VarType,
+    VarType, model::RESERVED_OBJECTIVE_NAME,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,8 +210,24 @@ pub(crate) struct LowModel {
     pub rows: Vec<LowRow>,
     pub general: Vec<GeneralConstraint>,
     pub sos: Vec<LowSos>,
+    /// Sense of a single-objective model. Multi-objective models are always
+    /// minimized, with maximized objectives given negated weights.
     pub sense: ObjectiveSense,
-    pub objective: Quadratic,
+    pub objectives: Vec<LowObjective>,
+}
+impl LowModel {
+    pub fn is_multi_objective(&self) -> bool {
+        self.objectives.len() > 1
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct LowObjective {
+    pub name: String,
+    pub expression: Quadratic,
+    pub priority: i32,
+    pub weight: f64,
+    pub abs_tol: f64,
+    pub rel_tol: f64,
 }
 
 struct Lowerer<'a> {
@@ -225,6 +241,7 @@ struct Lowerer<'a> {
     used_var_names: HashSet<String>,
     used_row_names: HashSet<String>,
     serial: usize,
+    reject_products: bool,
 }
 
 pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> {
@@ -234,7 +251,10 @@ pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> 
             value: config.comparison_tolerance,
         });
     }
-    let (sense, objective) = model.objective.as_ref().ok_or(Error::MissingObjective)?;
+    if model.objectives.is_empty() {
+        return Err(Error::MissingObjective);
+    }
+    let multi = model.objectives.len() > 1;
     // Reserve every explicit name before generating any automatic names, so
     // a user name that resembles our prefix always wins.
     let mut used_var_names: HashSet<String> =
@@ -261,9 +281,28 @@ pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> 
         rows: vec![],
         general: vec![],
         sos: vec![],
-        sense: *sense,
-        objective: Quadratic::default(),
+        sense: if multi {
+            ObjectiveSense::Minimize
+        } else {
+            model.objectives[0].sense
+        },
+        objectives: vec![],
     };
+    let mut used_row_names: HashSet<String> = model
+        .constraints
+        .iter()
+        .filter_map(|c| c.name.clone())
+        .chain(model.objectives.iter().filter_map(|o| o.name.clone()))
+        .collect();
+    let objective_names: Vec<String> = model
+        .objectives
+        .iter()
+        .map(|o| {
+            o.name
+                .clone()
+                .unwrap_or_else(|| objective_name(&mut used_row_names))
+        })
+        .collect();
     let mut this = Lowerer {
         model,
         config,
@@ -271,29 +310,69 @@ pub(crate) fn lower(model: &Model, config: &LoweringConfig) -> Result<LowModel> 
         bounds_cache: HashMap::new(),
         expr_cache: HashMap::new(),
         used_var_names,
-        used_row_names: model
-            .constraints
-            .iter()
-            .filter_map(|c| c.name.clone())
-            .collect(),
+        used_row_names,
         serial: 0,
+        reject_products: false,
     };
+    if multi {
+        // Gurobi requires linear objectives here. Lowering the objectives
+        // first ensures no product reaches them through the expression cache.
+        this.reject_products = true;
+        for (i, (objective, name)) in model.objectives.iter().zip(&objective_names).enumerate() {
+            let expression = Quadratic::from_affine(this.lower_expr(&objective.expression)?);
+            let sign = match objective.sense {
+                ObjectiveSense::Minimize => 1.0,
+                ObjectiveSense::Maximize => -1.0,
+            };
+            this.low.objectives.push(LowObjective {
+                name: name.clone(),
+                expression,
+                priority: objective
+                    .priority
+                    .unwrap_or((model.objectives.len() - 1 - i) as i32),
+                weight: sign * objective.weight,
+                abs_tol: objective.abs_tol,
+                rel_tol: objective.rel_tol,
+            });
+        }
+        this.reject_products = false;
+    }
     for constraint in &model.constraints {
         this.lower_constraint(constraint)?;
     }
     for sos in &model.sos {
         this.lower_sos(sos.kind, &sos.members)?;
     }
-    this.low.objective = if config.mode == LoweringMode::NativeMinlp {
-        if let Some(q) = this.try_quadratic(objective)? {
+    if !multi {
+        let objective = &model.objectives[0];
+        let expression = if config.mode == LoweringMode::NativeMinlp
+            && let Some(q) = this.try_quadratic(&objective.expression)?
+        {
             q
         } else {
-            Quadratic::from_affine(this.lower_expr(objective)?)
-        }
-    } else {
-        Quadratic::from_affine(this.lower_expr(objective)?)
-    };
+            Quadratic::from_affine(this.lower_expr(&objective.expression)?)
+        };
+        this.low.objectives.push(LowObjective {
+            name: objective_names.into_iter().next().unwrap(),
+            expression,
+            priority: 0,
+            weight: 1.0,
+            abs_tol: objective.abs_tol,
+            rel_tol: objective.rel_tol,
+        });
+    }
     Ok(this.low)
+}
+
+/// Names an unnamed objective `OBJ`, `OBJ1`, `OBJ2`, ..., skipping taken names.
+fn objective_name(used: &mut HashSet<String>) -> String {
+    let mut candidate = RESERVED_OBJECTIVE_NAME.to_owned();
+    let mut n = 0;
+    while !used.insert(candidate.clone()) {
+        n += 1;
+        candidate = format!("{RESERVED_OBJECTIVE_NAME}{n}");
+    }
+    candidate
 }
 
 fn unique_name(
@@ -498,6 +577,13 @@ impl Lowerer<'_> {
                 } else if let Some(c) = bb.as_constant() {
                     aa.scale(c)
                 } else if self.config.mode == LoweringMode::NativeMinlp {
+                    if self.reject_products {
+                        return Err(Error::CannotLower {
+                            expression: expr.clone(),
+                            mode: "native MINLP",
+                            reason: "multi-objective models require linear objectives".into(),
+                        });
+                    }
                     let bounds = self.bounds(expr)?;
                     let z = self.new_var(VarType::Continuous, bounds.lo, bounds.hi, "mul");
                     let q =

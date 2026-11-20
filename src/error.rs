@@ -8,6 +8,8 @@ pub enum Error {
         "{kind} name `{name}` is invalid: names must be nonempty, at most 255 bytes, and contain no whitespace"
     )]
     InvalidName { kind: &'static str, name: String },
+    #[error("{kind} name `{name}` is reserved")]
+    ReservedName { kind: &'static str, name: String },
     #[error("duplicate {kind} name `{name}`")]
     DuplicateName { kind: &'static str, name: String },
     #[error(

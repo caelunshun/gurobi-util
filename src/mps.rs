@@ -62,7 +62,22 @@ fn write_low(model: &LowModel) -> String {
     if model.sense == ObjectiveSense::Maximize {
         writeln!(out, "OBJSENSE\n MAX").unwrap();
     }
-    writeln!(out, "ROWS\n N OBJ").unwrap();
+    writeln!(out, "ROWS").unwrap();
+    for objective in &model.objectives {
+        write!(out, " N {}", objective.name).unwrap();
+        if model.is_multi_objective() {
+            write!(
+                out,
+                " {} {} {} {}",
+                objective.priority,
+                number(objective.weight),
+                number(objective.abs_tol),
+                number(objective.rel_tol)
+            )
+            .unwrap();
+        }
+        writeln!(out).unwrap();
+    }
     for row in &model.rows {
         let sense = match row.sense {
             RowSense::Eq => 'E',
@@ -79,10 +94,12 @@ fn write_low(model: &LowModel) -> String {
             writeln!(out, " MARK{i} 'MARKER' 'INTORG'").unwrap();
         }
         let mut entries: Vec<(&str, f64)> = Vec::new();
-        if let Some(c) = model.objective.affine.terms.get(&i)
-            && *c != 0.0
-        {
-            entries.push(("OBJ", *c));
+        for objective in &model.objectives {
+            if let Some(c) = objective.expression.affine.terms.get(&i)
+                && *c != 0.0
+            {
+                entries.push((&objective.name, *c));
+            }
         }
         for row in &model.rows {
             if let Some(c) = row.expression.affine.terms.get(&i)
@@ -92,7 +109,7 @@ fn write_low(model: &LowModel) -> String {
             }
         }
         if entries.is_empty() {
-            writeln!(out, " {} OBJ 0", var.name).unwrap();
+            writeln!(out, " {} {} 0", var.name, model.objectives[0].name).unwrap();
         } else {
             for chunk in entries.chunks(2) {
                 write!(out, " {}", var.name).unwrap();
@@ -108,13 +125,16 @@ fn write_low(model: &LowModel) -> String {
     }
 
     writeln!(out, "RHS").unwrap();
-    if model.objective.affine.constant != 0.0 {
-        writeln!(
-            out,
-            " RHS1 OBJ {}",
-            number(-model.objective.affine.constant)
-        )
-        .unwrap();
+    for objective in &model.objectives {
+        if objective.expression.affine.constant != 0.0 {
+            writeln!(
+                out,
+                " RHS1 {} {}",
+                objective.name,
+                number(-objective.expression.affine.constant)
+            )
+            .unwrap();
+        }
     }
     for row in &model.rows {
         if row.rhs != 0.0 {
@@ -167,9 +187,12 @@ fn write_low(model: &LowModel) -> String {
         }
     }
 
-    if !model.objective.terms.is_empty() {
+    // Lowering only produces quadratic terms for single-objective models.
+    if let [objective] = model.objectives.as_slice()
+        && !objective.expression.terms.is_empty()
+    {
         writeln!(out, "QUADOBJ").unwrap();
-        for (&(i, j), &coefficient) in &model.objective.terms {
+        for (&(i, j), &coefficient) in &objective.expression.terms {
             // QUADOBJ has an implicit 1/2 multiplier. Off-diagonal entries
             // implicitly supply both symmetric matrix entries.
             let value = if i == j {

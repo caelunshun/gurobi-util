@@ -3,7 +3,9 @@
 //! Expressions support arithmetic, products, `abs`, `min`, `max`, numeric
 //! comparisons, logical operations, and conditional selection. Comparison and
 //! logical expressions are numeric zero/one values. Models can be lowered to a
-//! native Gurobi quadratic/general-constraint formulation.
+//! native Gurobi quadratic/general-constraint formulation. Models with several
+//! linear objectives use Gurobi's hierarchical and blended multi-objective
+//! optimization.
 //!
 //! This crate emits Gurobi's free-format MPS extensions and requires Gurobi 12
 //! or newer. It does not link to the Gurobi native library.
@@ -19,7 +21,8 @@ pub use error::{Error, Result};
 pub use expr::{Expr, Variable};
 pub use lower::{LoweringConfig, LoweringMode};
 pub use model::{
-    Constraint, ConstraintId, Model, ObjectiveSense, Relation, SosId, SosType, Var, VarType,
+    Constraint, ConstraintId, Model, Objective, ObjectiveId, ObjectiveSense, Relation, SosId,
+    SosType, Var, VarType,
 };
 pub use solver::{Solution, SolveStatus, Solver, SolverConfig};
 
@@ -107,5 +110,98 @@ mod tests {
             mps::to_mps(&bad, &LoweringConfig::default()),
             Err(Error::InvalidPwl(_))
         ));
+    }
+
+    #[test]
+    fn objective_row_name_is_reserved() {
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::continuous()).unwrap();
+        assert!(matches!(
+            model.add_constraint(Constraint::ge(x, 2.0).with_name("OBJ")),
+            Err(Error::ReservedName { .. })
+        ));
+        model
+            .add_constraint(Constraint::ge(x, 2.0).with_name("OBJ1"))
+            .unwrap();
+        model
+            .add_objective(Objective::minimize(x).with_name("OBJ2"))
+            .unwrap();
+        assert!(matches!(
+            model.add_objective(Objective::minimize(x).with_name("OBJ1")),
+            Err(Error::DuplicateName { .. })
+        ));
+        assert!(matches!(
+            model.add_constraint(Constraint::ge(x, 0.0).with_name("OBJ2")),
+            Err(Error::DuplicateName { .. })
+        ));
+        model.add_objective(Objective::maximize(x)).unwrap();
+        model.add_objective(Objective::minimize(x)).unwrap();
+        let mps = mps::to_mps(&model, &LoweringConfig::default()).unwrap();
+        assert!(mps.contains("ROWS\n N OBJ2 2 1"));
+        assert!(mps.contains("\n N OBJ 1 -1"));
+        assert!(mps.contains("\n N OBJ3 0 1"));
+    }
+
+    #[test]
+    fn multi_objective_rows_and_constants() {
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::continuous()).unwrap();
+        model
+            .add_objective(
+                Objective::minimize(x + 3.0)
+                    .with_name("first")
+                    .abs_tol(2.0)
+                    .rel_tol(0.5),
+            )
+            .unwrap();
+        model
+            .add_objective(Objective::maximize(x).weight(4.0).priority(7))
+            .unwrap();
+        let mps = mps::to_mps(&model, &LoweringConfig::default()).unwrap();
+        assert!(!mps.contains("OBJSENSE"));
+        let rows: Vec<Vec<&str>> = mps
+            .lines()
+            .filter(|l| l.starts_with(" N "))
+            .map(|l| l.split_whitespace().skip(1).collect())
+            .collect();
+        let fields =
+            |row: &[&str]| -> Vec<f64> { row[1..].iter().map(|f| f.parse().unwrap()).collect() };
+        assert_eq!(
+            (rows[0][0], fields(&rows[0])),
+            ("first", vec![1.0, 1.0, 2.0, 0.5])
+        );
+        assert_eq!(
+            (rows[1][0], fields(&rows[1])),
+            ("OBJ", vec![7.0, -4.0, 1e-6, 0.0])
+        );
+        assert!(mps.contains(" RHS1 first -3.00000000000000000e0"));
+        assert!(matches!(
+            model.add_objective(Objective::minimize(x).rel_tol(-1.0)),
+            Err(Error::NonFinite { .. })
+        ));
+        assert!(matches!(
+            model.add_objective(Objective::minimize(x).weight(f64::NAN)),
+            Err(Error::NonFinite { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_objective_rejects_quadratic_objectives() {
+        let native = LoweringConfig::new(LoweringMode::NativeMinlp);
+        let mut model = Model::unnamed();
+        let x = model.add_var(Var::continuous().bounds(0.0, 2.0)).unwrap();
+        let y = model.add_var(Var::continuous().bounds(0.0, 2.0)).unwrap();
+        let product = x * y;
+        model.add_le(product.clone(), 1.0).unwrap();
+        model.add_objective(Objective::minimize(x)).unwrap();
+        model
+            .add_objective(Objective::minimize((product - 1.0).abs()))
+            .unwrap();
+        assert!(matches!(
+            mps::to_mps(&model, &native),
+            Err(Error::CannotLower { .. })
+        ));
+        model.minimize(x * y).unwrap();
+        assert!(mps::to_mps(&model, &native).unwrap().contains("QUADOBJ"));
     }
 }

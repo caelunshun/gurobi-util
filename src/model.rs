@@ -121,6 +121,80 @@ pub enum ObjectiveSense {
     Maximize,
 }
 
+/// An objective function. A model with several objectives is solved with
+/// Gurobi's multi-objective optimization, which requires linear objectives.
+///
+/// Priority, weight, and tolerances only apply to multi-objective models.
+/// By default objectives are prioritized in the order they are added, with
+/// the first objective highest. Objectives sharing a priority are blended by
+/// weight; the weight's sign is relative to the objective's own sense.
+#[derive(Clone, Debug)]
+pub struct Objective {
+    pub(crate) sense: ObjectiveSense,
+    pub(crate) expression: Expr,
+    pub(crate) name: Option<String>,
+    pub(crate) priority: Option<i32>,
+    pub(crate) weight: f64,
+    pub(crate) abs_tol: f64,
+    pub(crate) rel_tol: f64,
+}
+
+impl Objective {
+    pub fn new<E: Into<Expr>>(sense: ObjectiveSense, expression: E) -> Self {
+        Self {
+            sense,
+            expression: expression.into(),
+            name: None,
+            priority: None,
+            weight: 1.0,
+            abs_tol: 1e-6,
+            rel_tol: 0.0,
+        }
+    }
+    pub fn minimize<E: Into<Expr>>(expression: E) -> Self {
+        Self::new(ObjectiveSense::Minimize, expression)
+    }
+    pub fn maximize<E: Into<Expr>>(expression: E) -> Self {
+        Self::new(ObjectiveSense::Maximize, expression)
+    }
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+    /// Overrides the insertion-order priority. Higher priorities are optimized first.
+    pub fn priority(mut self, priority: i32) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+    pub fn weight(mut self, weight: f64) -> Self {
+        self.weight = weight;
+        self
+    }
+    /// Absolute degradation allowed for this objective when optimizing
+    /// lower-priority objectives. Gurobi ignores tolerances for continuous models.
+    pub fn abs_tol(mut self, tolerance: f64) -> Self {
+        self.abs_tol = tolerance;
+        self
+    }
+    /// Relative degradation allowed for this objective when optimizing
+    /// lower-priority objectives. Gurobi ignores tolerances for continuous models.
+    pub fn rel_tol(mut self, tolerance: f64) -> Self {
+        self.rel_tol = tolerance;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectiveId(pub(crate) usize);
+impl ObjectiveId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Row name used for an unnamed objective, which constraints may not use.
+pub(crate) const RESERVED_OBJECTIVE_NAME: &str = "OBJ";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConstraintId(pub(crate) usize);
 impl ConstraintId {
@@ -135,7 +209,7 @@ pub struct Model {
     pub(crate) vars: Vec<Var>,
     pub(crate) constraints: Vec<Constraint>,
     pub(crate) sos: Vec<Sos>,
-    pub(crate) objective: Option<(ObjectiveSense, Expr)>,
+    pub(crate) objectives: Vec<Objective>,
 }
 
 impl Default for Model {
@@ -151,7 +225,7 @@ impl Model {
             vars: vec![],
             constraints: vec![],
             sos: vec![],
-            objective: None,
+            objectives: vec![],
         }
     }
     pub fn new(name: impl Into<String>) -> Self {
@@ -195,11 +269,14 @@ impl Model {
 
     pub fn add_constraint(&mut self, constraint: Constraint) -> Result<ConstraintId> {
         validate_optional_name("constraint", constraint.name.as_deref())?;
+        if constraint.name.as_deref() == Some(RESERVED_OBJECTIVE_NAME) {
+            return Err(Error::ReservedName {
+                kind: "constraint",
+                name: RESERVED_OBJECTIVE_NAME.into(),
+            });
+        }
         if let Some(name) = &constraint.name
-            && self
-                .constraints
-                .iter()
-                .any(|c| c.name.as_ref() == Some(name))
+            && self.row_name_taken(name)
         {
             return Err(Error::DuplicateName {
                 kind: "constraint",
@@ -261,12 +338,13 @@ impl Model {
         self.sos.len()
     }
 
+    /// Replaces all objectives with a single objective.
     pub fn set_objective<E: Into<Expr>>(
         &mut self,
         sense: ObjectiveSense,
         expression: E,
     ) -> Result<()> {
-        self.objective = Some((sense, expression.into()));
+        self.objectives = vec![Objective::new(sense, expression)];
         Ok(())
     }
     pub fn minimize<E: Into<Expr>>(&mut self, expression: E) -> Result<()> {
@@ -276,11 +354,54 @@ impl Model {
         self.set_objective(ObjectiveSense::Maximize, expression)
     }
 
+    /// Adds an objective. Objective and constraint names share one namespace.
+    pub fn add_objective(&mut self, objective: Objective) -> Result<ObjectiveId> {
+        validate_optional_name("objective", objective.name.as_deref())?;
+        if let Some(name) = &objective.name
+            && self.row_name_taken(name)
+        {
+            return Err(Error::DuplicateName {
+                kind: "objective",
+                name: name.clone(),
+            });
+        }
+        if !objective.weight.is_finite() {
+            return Err(Error::NonFinite {
+                context: "objective weight",
+                value: objective.weight,
+            });
+        }
+        for value in [objective.abs_tol, objective.rel_tol] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(Error::NonFinite {
+                    context: "objective tolerance (which must also be non-negative)",
+                    value,
+                });
+            }
+        }
+        let id = ObjectiveId(self.objectives.len());
+        self.objectives.push(objective);
+        Ok(id)
+    }
+
+    fn row_name_taken(&self, name: &str) -> bool {
+        self.constraints
+            .iter()
+            .any(|c| c.name.as_deref() == Some(name))
+            || self
+                .objectives
+                .iter()
+                .any(|o| o.name.as_deref() == Some(name))
+    }
+
     pub fn variable_count(&self) -> usize {
         self.vars.len()
     }
     pub fn constraint_count(&self) -> usize {
         self.constraints.len()
+    }
+    pub fn objective_count(&self) -> usize {
+        self.objectives.len()
     }
 }
 
