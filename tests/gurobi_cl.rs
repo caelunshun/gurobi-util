@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{process::Command, time::Instant};
 
 use gurobi_util::*;
 
@@ -258,5 +258,169 @@ fn infeasible_multi_objective_reports_no_values() -> Result<()> {
     let solution = Solver::new().solve(&model)?;
     assert_eq!(solution.status(), SolveStatus::Infeasible);
     assert_eq!(solution.objective_value_of(first), None);
+    Ok(())
+}
+
+fn random_numbers() -> impl FnMut(u64, u64) -> f64 {
+    let mut state = 1u64;
+    move |lo, hi| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lo + (state >> 33) % (hi - lo + 1)) as f64
+    }
+}
+
+/// A covering problem hard enough for Gurobi to find several incumbents.
+fn covering_model() -> Result<(Model, Vec<Variable>, Vec<f64>)> {
+    let mut model = Model::new("covering");
+    let mut random = random_numbers();
+    let vars = (0..80)
+        .map(|_| model.add_var(Var::integer().bounds(0.0, 5.0)))
+        .collect::<Result<Vec<_>>>()?;
+    let costs: Vec<f64> = vars.iter().map(|_| random(5, 60)).collect();
+    for _ in 0..40 {
+        let lhs = vars
+            .iter()
+            .fold(Expr::constant(0.0), |sum, &v| sum + v * random(0, 40));
+        model.add_ge(lhs, random(400, 900))?;
+    }
+    Ok((model, vars, costs))
+}
+
+fn dot(vars: &[Variable], costs: &[f64]) -> Expr {
+    vars.iter()
+        .zip(costs)
+        .fold(Expr::constant(0.0), |sum, (&v, &c)| sum + v * c)
+}
+
+#[test]
+fn streams_improving_incumbents() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    for maximize in [false, true] {
+        let (mut model, vars, costs) = covering_model()?;
+        let sign = if maximize { -1.0 } else { 1.0 };
+        let objective = dot(&vars, &costs) * sign + 7.0;
+        if maximize {
+            model.maximize(objective)?;
+        } else {
+            model.minimize(objective)?;
+        }
+        let handle = Solver::new().start(&model)?;
+        let mut objectives = vec![];
+        for incumbent in handle.incumbents() {
+            let value = incumbent.objective_value();
+            let mut evaluated = 7.0;
+            for (&v, c) in vars.iter().zip(&costs) {
+                evaluated += sign * c * incumbent.value(v)?;
+            }
+            assert!((value - evaluated).abs() < 1e-4);
+            objectives.push(value);
+        }
+        let solution = handle.wait()?;
+        assert!(solution.incumbent_error().is_none());
+        assert_eq!(solution.status(), SolveStatus::Optimal);
+        assert!(objectives.len() > 1);
+        assert!(objectives.windows(2).all(|w| sign * w[1] < sign * w[0]));
+        let last = *objectives.last().unwrap();
+        assert!((last - solution.objective_value().unwrap()).abs() < 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn incumbents_arrive_before_the_solve_ends() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    // A relaxed market split problem: trivially feasible, but its optimality
+    // proof is far out of reach within the time limit.
+    let mut random = random_numbers();
+    let mut model = Model::unnamed();
+    let x = (0..50)
+        .map(|_| model.add_var(Var::integer().bounds(0.0, 1.0)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut total_slack = Expr::constant(0.0);
+    for _ in 0..6 {
+        let coefficients: Vec<f64> = x.iter().map(|_| random(0, 99)).collect();
+        let over = model.add_var(Var::continuous().bounds(0.0, 1e4))?;
+        let under = model.add_var(Var::continuous().bounds(0.0, 1e4))?;
+        let target = (coefficients.iter().sum::<f64>() / 2.0).floor();
+        model.add_eq(dot(&x, &coefficients) + over - under, target)?;
+        total_slack = total_slack + over + under;
+    }
+    model.minimize(total_slack)?;
+    let solver = Solver::new().config(SolverConfig::new().time_limit_secs(3.0));
+    let start = Instant::now();
+    let handle = solver.start(&model)?;
+    handle.incumbents().recv().unwrap();
+    let first = start.elapsed();
+    let solution = handle.wait()?;
+    assert_eq!(solution.status(), SolveStatus::TimeLimit);
+    assert!(first < start.elapsed() / 2);
+    Ok(())
+}
+
+#[test]
+fn background_solve_rejects_multiple_objectives() -> Result<()> {
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::integer().bounds(0.0, 1.0))?;
+    model.add_objective(Objective::minimize(x))?;
+    model.add_objective(Objective::maximize(x))?;
+    assert!(matches!(
+        Solver::new().start(&model),
+        Err(Error::MultiObjectiveIncumbents)
+    ));
+    Ok(())
+}
+
+#[test]
+fn background_solve_without_incumbents() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::integer().bounds(0.0, 1.0))?;
+    model.add_ge(x, 2.0)?;
+    model.minimize(x)?;
+    let handle = Solver::new().start(&model)?;
+    assert!(handle.incumbents().recv().is_err());
+    assert_eq!(handle.wait()?.status(), SolveStatus::Infeasible);
+    Ok(())
+}
+
+#[test]
+fn dropping_the_receiver_does_not_stop_the_solve() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let (mut model, vars, costs) = covering_model()?;
+    model.minimize(dot(&vars, &costs))?;
+    let solution = Solver::new().start(&model)?.wait()?;
+    assert_eq!(solution.status(), SolveStatus::Optimal);
+    assert!(solution.incumbent_error().is_none());
+    Ok(())
+}
+
+#[test]
+fn background_solve_reports_setup_errors() -> Result<()> {
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::integer().bounds(0.0, 1.0))?;
+    model.minimize(x)?;
+    let start = |config| Solver::new().config(config).start(&model);
+    assert!(matches!(
+        start(SolverConfig::new().parameter("solfiles", "elsewhere")),
+        Err(Error::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        start(SolverConfig::new().gurobi_cl("/nonexistent/gurobi_cl")),
+        Err(Error::SolverLaunch { .. })
+    ));
     Ok(())
 }

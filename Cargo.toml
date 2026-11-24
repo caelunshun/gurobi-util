@@ -6,6 +6,8 @@ description = "High-level Rust model builder for solving Gurobi models through g
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+flume = "0.12.0"
+notify = "9.0.0"
 serde_json = "1.0"
 tempfile = "3.15"
 thiserror = "2.0"

@@ -31,15 +31,9 @@ pub fn write_mps_file(
 pub(crate) fn lower_and_write(
     model: &crate::Model,
     config: &LoweringConfig,
-) -> Result<(String, Vec<String>)> {
+) -> Result<(String, LowModel)> {
     let low = lower(model, config)?;
-    let names = low
-        .vars
-        .iter()
-        .take(low.original_var_count)
-        .map(|v| v.name.clone())
-        .collect();
-    Ok((write_low(&low), names))
+    Ok((write_low(&low), low))
 }
 
 fn write_low(model: &LowModel) -> String {

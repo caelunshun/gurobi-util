@@ -40,6 +40,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("failed to create temporary solver directory: {0}")]
     TempDir(std::io::Error),
+    #[error("failed to watch for incumbent solutions: {0}")]
+    Watch(#[from] notify::Error),
+    #[error("live incumbents are not supported for multi-objective models")]
+    MultiObjectiveIncumbents,
     #[error("failed to execute `{executable}`: {source}")]
     SolverLaunch {
         executable: PathBuf,

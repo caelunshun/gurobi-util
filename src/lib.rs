@@ -12,6 +12,7 @@
 
 mod error;
 mod expr;
+mod incumbent;
 mod lower;
 mod model;
 pub mod mps;
@@ -19,12 +20,13 @@ mod solver;
 
 pub use error::{Error, Result};
 pub use expr::{Expr, Variable};
+pub use incumbent::Incumbent;
 pub use lower::{LoweringConfig, LoweringMode};
 pub use model::{
     Constraint, ConstraintId, Model, Objective, ObjectiveId, ObjectiveSense, Relation, SosId,
     SosType, Var, VarType,
 };
-pub use solver::{Solution, SolveStatus, Solver, SolverConfig};
+pub use solver::{Solution, SolveHandle, SolveStatus, Solver, SolverConfig};
 
 pub(crate) use expr::{Comparison, Node};
 
