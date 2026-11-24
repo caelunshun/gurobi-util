@@ -225,6 +225,7 @@ impl SolveStatus {
 pub struct Solution {
     status: SolveStatus,
     objective: Option<f64>,
+    objective_bound: Option<f64>,
     objective_values: Vec<f64>,
     values: Vec<Option<f64>>,
     stdout: String,
@@ -240,6 +241,12 @@ impl Solution {
     /// combined value for multi-objective models; use [`Self::objective_value_of`].
     pub fn objective_value(&self) -> Option<f64> {
         self.objective
+    }
+    /// Best proven bound on the optimal objective value of a single-objective
+    /// model: a lower bound when minimizing, and an upper bound when maximizing.
+    /// Available whether or not an incumbent was found.
+    pub fn objective_bound(&self) -> Option<f64> {
+        self.objective_bound
     }
     /// Value of one objective, in its own unweighted terms.
     pub fn objective_value_of(&self, objective: ObjectiveId) -> Option<f64> {
@@ -373,6 +380,11 @@ impl Job {
             .and_then(|v| v.as_i64())
             .ok_or_else(|| Error::InvalidSolution("missing numeric SolutionInfo.Status".into()))?;
         let objective = info.get("ObjVal").and_then(|v| v.as_f64());
+        // Gurobi reports infinity as 1e100.
+        let objective_bound = info
+            .get("ObjBound")
+            .and_then(|v| v.as_f64())
+            .filter(|bound| bound.abs() < 1e100);
         let objective_values = match info.get("ObjNVal").and_then(|v| v.as_array()) {
             Some(values) => values
                 .iter()
@@ -397,6 +409,7 @@ impl Job {
         Ok(Solution {
             status: SolveStatus::from_code(status_code),
             objective,
+            objective_bound,
             objective_values,
             values,
             stdout,

@@ -295,6 +295,35 @@ fn dot(vars: &[Variable], costs: &[f64]) -> Expr {
 }
 
 #[test]
+fn reports_objective_bound() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let (mut model, vars, costs) = covering_model()?;
+    model.minimize(dot(&vars, &costs))?;
+    let loose = Solver::new()
+        .config(SolverConfig::default().mip_gap(0.5))
+        .solve(&model)?;
+    let best = Solver::new()
+        .config(SolverConfig::default().mip_gap(0.01))
+        .solve(&model)?
+        .objective_value()
+        .unwrap();
+    let bound = loose.objective_bound().unwrap();
+    assert!(0.0 < bound && bound <= best + 1e-6);
+
+    // An infeasible model has no finite bound.
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::binary())?;
+    model.add_ge(x, 2.0)?;
+    model.minimize(x)?;
+    let infeasible = Solver::new().solve(&model)?;
+    assert_eq!(infeasible.objective_bound(), None);
+    Ok(())
+}
+
+#[test]
 fn streams_improving_incumbents() -> Result<()> {
     if !gurobi_available() {
         eprintln!("skipping: gurobi_cl is not available");
