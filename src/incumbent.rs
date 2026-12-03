@@ -2,9 +2,10 @@ use std::{
     collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use flume::{Receiver, Sender};
+use flume::{Receiver, RecvTimeoutError, Sender};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tempfile::TempDir;
 
@@ -75,50 +76,75 @@ impl Monitor {
         self.signal_sender.clone()
     }
 
-    /// Sends incumbents in the order they were found until the solver exits or
-    /// the receiver is dropped.
-    pub fn run(&self, low: &LowModel, incumbents: Sender<Incumbent>) -> Result<()> {
-        let parser = Parser::new(low);
-        let mut next = 0;
-        let mut best = None;
-        loop {
-            let mut exited = matches!(self.signals.recv(), Ok(Signal::SolverExited) | Err(_));
-            exited |= self
+    /// Blocks until files change, the solver exits, or `timeout` elapses.
+    /// Returns whether the solver has exited.
+    pub fn wait(&self, timeout: Option<Duration>) -> bool {
+        let first = match timeout {
+            Some(timeout) => self
+                .signals
+                .recv_timeout(timeout)
+                .map_err(|e| matches!(e, RecvTimeoutError::Disconnected)),
+            None => self.signals.recv().map_err(|_| true),
+        };
+        let exited = first.map_or_else(
+            |disconnected| disconnected,
+            |s| matches!(s, Signal::SolverExited),
+        );
+        exited
+            | self
                 .signals
                 .try_iter()
-                .any(|s| matches!(s, Signal::SolverExited));
-            loop {
-                let path = solution_path(self.directory.path(), next);
-                let text = match std::fs::read_to_string(&path) {
-                    Ok(text) => text,
-                    Err(e) if e.kind() == ErrorKind::NotFound => break,
-                    Err(e) => return Err(e.into()),
-                };
-                let Some(incumbent) = parser.parse(&text)? else {
-                    if exited {
-                        return Err(Error::InvalidSolution(format!(
-                            "incumbent file {next} is incomplete"
-                        )));
-                    }
-                    break;
-                };
-                // Gurobi also writes non-improving solutions it adds to its pool.
-                let improves = best.is_none_or(|best| match low.sense {
-                    ObjectiveSense::Minimize => incumbent.objective < best,
-                    ObjectiveSense::Maximize => incumbent.objective > best,
-                });
-                if improves {
-                    best = Some(incumbent.objective);
-                    if incumbents.send(incumbent).is_err() {
-                        return Ok(());
-                    }
+                .any(|s| matches!(s, Signal::SolverExited))
+    }
+
+    pub fn scanner<'a>(&'a self, low: &'a LowModel) -> Scanner<'a> {
+        Scanner {
+            directory: self.directory.path(),
+            parser: Parser::new(low),
+            next: 0,
+            best: None,
+        }
+    }
+}
+
+/// Reads the solution files in the order Gurobi wrote them.
+pub(crate) struct Scanner<'a> {
+    directory: &'a Path,
+    parser: Parser<'a>,
+    next: usize,
+    best: Option<f64>,
+}
+impl Scanner<'_> {
+    /// Passes each newly written incumbent that improves on the last to
+    /// `found`. Once the solver has exited, every file must be complete.
+    pub fn scan(&mut self, exited: bool, mut found: impl FnMut(Incumbent)) -> Result<()> {
+        loop {
+            let path = solution_path(self.directory, self.next);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            let Some(incumbent) = self.parser.parse(&text)? else {
+                if exited {
+                    return Err(Error::InvalidSolution(format!(
+                        "incumbent file {} is incomplete",
+                        self.next
+                    )));
                 }
-                let _ = std::fs::remove_file(&path);
-                next += 1;
-            }
-            if exited {
                 return Ok(());
+            };
+            // Gurobi also writes non-improving solutions it adds to its pool.
+            let improves = self.best.is_none_or(|best| match self.parser.low.sense {
+                ObjectiveSense::Minimize => incumbent.objective < best,
+                ObjectiveSense::Maximize => incumbent.objective > best,
+            });
+            if improves {
+                self.best = Some(incumbent.objective);
+                found(incumbent);
             }
+            let _ = std::fs::remove_file(&path);
+            self.next += 1;
         }
     }
 }

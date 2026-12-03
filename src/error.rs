@@ -44,6 +44,10 @@ pub enum Error {
     Watch(#[from] notify::Error),
     #[error("live incumbents are not supported for multi-objective models")]
     MultiObjectiveIncumbents,
+    #[error("termination rules are not supported for multi-objective models")]
+    MultiObjectiveTermination,
+    #[error("termination rules are only supported on Unix")]
+    TerminationUnsupported,
     #[error("failed to execute `{executable}`: {source}")]
     SolverLaunch {
         executable: PathBuf,

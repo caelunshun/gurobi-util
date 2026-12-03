@@ -1,4 +1,8 @@
-use std::{process::Command, time::Instant};
+use std::{
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use gurobi_util::*;
 
@@ -450,6 +454,160 @@ fn background_solve_reports_setup_errors() -> Result<()> {
     assert!(matches!(
         start(SolverConfig::new().gurobi_cl("/nonexistent/gurobi_cl")),
         Err(Error::SolverLaunch { .. })
+    ));
+    Ok(())
+}
+
+/// Like [`dot`], but nested logarithmically deep, as lowering recurses through
+/// expressions.
+fn balanced_dot(vars: &[Variable], costs: &[f64]) -> Expr {
+    if vars.len() == 1 {
+        return vars[0] * costs[0];
+    }
+    let middle = vars.len() / 2;
+    balanced_dot(&vars[..middle], &costs[..middle])
+        + balanced_dot(&vars[middle..], &costs[middle..])
+}
+
+/// A multidimensional knapsack problem whose gap closes quickly at first but
+/// whose optimality proof is far out of reach.
+fn knapsack_model() -> Result<Model> {
+    let mut random = random_numbers();
+    let mut model = Model::unnamed();
+    let x = (0..400)
+        .map(|_| model.add_var(Var::binary()))
+        .collect::<Result<Vec<_>>>()?;
+    for _ in 0..30 {
+        let weights: Vec<f64> = x.iter().map(|_| random(1, 1000)).collect();
+        let capacity = (weights.iter().sum::<f64>() / 2.0).floor();
+        model.add_le(balanced_dot(&x, &weights), capacity)?;
+    }
+    let profits: Vec<f64> = x.iter().map(|_| random(1, 1000)).collect();
+    model.maximize(balanced_dot(&x, &profits))?;
+    Ok(model)
+}
+
+#[test]
+fn terminates_once_the_gap_is_small() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let model = knapsack_model()?;
+    let seen = Arc::new(Mutex::new(vec![]));
+    let config = SolverConfig::new()
+        .time_limit_secs(60.0)
+        .mip_gap(0.0)
+        .terminate_when({
+            let seen = seen.clone();
+            move |progress| {
+                seen.lock().unwrap().push(progress.clone());
+                progress.gap().is_some_and(|gap| gap < 0.01)
+            }
+        });
+    let start = Instant::now();
+    let solution = Solver::new().config(config).solve(&model)?;
+    assert!(start.elapsed() < Duration::from_secs(30));
+    assert_eq!(solution.status(), SolveStatus::Interrupted);
+    assert!(solution.terminated_by_rule());
+    let (objective, bound) = (
+        solution.objective_value().unwrap(),
+        solution.objective_bound().unwrap(),
+    );
+    assert!((bound - objective) / objective < 0.01);
+
+    let seen = seen.lock().unwrap();
+    let last = seen.last().unwrap();
+    assert!(last.gap().unwrap() < 0.01);
+    assert!(last.objective_value().unwrap() <= objective);
+    for pair in seen.windows(2) {
+        assert!(pair[0].elapsed() <= pair[1].elapsed());
+    }
+    for progress in seen.iter() {
+        if let (Some(value), Some(bound)) = (progress.objective_value(), progress.objective_bound())
+        {
+            assert!(value <= bound + 1e-3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terminates_after_elapsed_time() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let model = knapsack_model()?;
+    let config = SolverConfig::new()
+        .time_limit_secs(60.0)
+        .terminate_when(|progress| progress.elapsed() >= Duration::from_secs(1));
+    let start = Instant::now();
+    let handle = Solver::new().config(config).start(&model)?;
+    assert!(handle.incumbents().recv().is_ok());
+    let solution = handle.wait()?;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(solution.status(), SolveStatus::Interrupted);
+    assert!(solution.terminated_by_rule());
+    assert!(solution.has_incumbent());
+    Ok(())
+}
+
+#[test]
+fn rule_that_never_fires_leaves_the_solve_alone() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let (mut model, vars, costs) = covering_model()?;
+    model.minimize(dot(&vars, &costs))?;
+    let calls = Arc::new(Mutex::new(0));
+    let config = SolverConfig::new().terminate_when({
+        let calls = calls.clone();
+        move |_| {
+            *calls.lock().unwrap() += 1;
+            false
+        }
+    });
+    let solution = Solver::new().config(config).solve(&model)?;
+    assert_eq!(solution.status(), SolveStatus::Optimal);
+    assert!(!solution.terminated_by_rule());
+    assert!(solution.incumbent_error().is_none());
+    assert!(*calls.lock().unwrap() > 0);
+    Ok(())
+}
+
+#[test]
+fn interrupts_background_solve() -> Result<()> {
+    if !gurobi_available() {
+        eprintln!("skipping: gurobi_cl is not available");
+        return Ok(());
+    }
+    let model = knapsack_model()?;
+    let config = SolverConfig::new().time_limit_secs(60.0);
+    let start = Instant::now();
+    let handle = Solver::new().config(config).start(&model)?;
+    handle.incumbents().recv().unwrap();
+    assert!(handle.interrupt());
+    let solution = handle.wait()?;
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(solution.status(), SolveStatus::Interrupted);
+    assert!(!solution.terminated_by_rule());
+    assert!(solution.has_incumbent());
+    Ok(())
+}
+
+#[test]
+fn termination_rule_rejects_multiple_objectives() -> Result<()> {
+    let mut model = Model::unnamed();
+    let x = model.add_var(Var::integer().bounds(0.0, 1.0))?;
+    model.add_objective(Objective::minimize(x))?;
+    model.add_objective(Objective::maximize(x))?;
+    let config = SolverConfig::new().terminate_when(|_| true);
+    assert!(matches!(
+        Solver::new().config(config).solve(&model),
+        Err(Error::MultiObjectiveTermination)
     ));
     Ok(())
 }

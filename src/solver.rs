@@ -1,24 +1,33 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    fmt::Display,
+    fmt::{self, Display},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::Arc,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-use flume::Receiver;
+use flume::{Receiver, Sender};
 use tempfile::TempDir;
 
 use crate::{
-    Error, Incumbent, LoweringConfig, LoweringMode, Model, ObjectiveId, Result, Variable,
+    Error, Incumbent, LoweringConfig, LoweringMode, Model, ObjectiveId, Progress, Result, Variable,
     incumbent::{Monitor, Signal},
     lower::LowModel,
     mps::lower_and_write,
+    process::Process,
+    progress::LogReader,
 };
 
-#[derive(Clone, Debug)]
+/// A rule deciding whether to stop a solve; see [`SolverConfig::terminate_when`].
+pub type TerminationRule = Arc<dyn Fn(&Progress) -> bool + Send + Sync>;
+
+/// How often a termination rule is checked when no incumbent arrives.
+const RULE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone)]
 pub struct SolverConfig {
     pub executable: PathBuf,
     pub lowering: LoweringConfig,
@@ -29,6 +38,23 @@ pub struct SolverConfig {
     /// When enabled, [`Solution::stdout`] and [`Solution::stderr`] are empty,
     /// as the child process's output is not captured.
     pub forward_output: bool,
+    /// See [`Self::terminate_when`].
+    pub terminate_when: Option<TerminationRule>,
+}
+impl fmt::Debug for SolverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SolverConfig")
+            .field("executable", &self.executable)
+            .field("lowering", &self.lowering)
+            .field("parameters", &self.parameters)
+            .field("work_directory", &self.work_directory)
+            .field("forward_output", &self.forward_output)
+            .field(
+                "terminate_when",
+                &self.terminate_when.as_ref().map(|_| "<rule>"),
+            )
+            .finish()
+    }
 }
 impl Default for SolverConfig {
     fn default() -> Self {
@@ -38,6 +64,7 @@ impl Default for SolverConfig {
             parameters: vec![],
             work_directory: None,
             forward_output: false,
+            terminate_when: None,
         }
     }
 }
@@ -85,6 +112,33 @@ impl SolverConfig {
         self.forward_output = forward;
         self
     }
+    /// Interrupts the solve, as Ctrl-C would, once `rule` returns `true`. The
+    /// solution then has status [`SolveStatus::Interrupted`], holds the best
+    /// incumbent found, and reports [`Solution::terminated_by_rule`].
+    ///
+    /// The rule is checked whenever an incumbent is found and every 100 ms. The
+    /// objective bound is read from Gurobi's log file, so it is unavailable when
+    /// that is disabled through `LogFile` or `OutputFlag`. `DisplayInterval`
+    /// defaults to 1 second so that the bound is reported often.
+    ///
+    /// Only supported on Unix and for single-objective models. As with
+    /// [`Solver::start`], the `SolFiles` parameter must not be configured.
+    pub fn terminate_when(
+        mut self,
+        rule: impl Fn(&Progress) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.terminate_when = Some(Arc::new(rule));
+        self
+    }
+    /// The value of the last setting of a parameter, whose name is
+    /// case-insensitive.
+    fn parameter_value(&self, name: &str) -> Option<&str> {
+        self.parameters
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +154,12 @@ impl Solver {
         self
     }
     pub fn solve(&self, model: &Model) -> Result<Solution> {
+        if self.config.terminate_when.is_some() {
+            if model.objective_count() > 1 {
+                return Err(Error::MultiObjectiveTermination);
+            }
+            return self.launch(model)?.wait();
+        }
         let job = Job::new(model, &self.config)?;
         let output = job.spawn()?.wait_with_output()?;
         job.finish(output)
@@ -116,6 +176,13 @@ impl Solver {
         if model.objective_count() > 1 {
             return Err(Error::MultiObjectiveIncumbents);
         }
+        self.launch(model)
+    }
+
+    fn launch(&self, model: &Model) -> Result<SolveHandle> {
+        if cfg!(not(unix)) && self.config.terminate_when.is_some() {
+            return Err(Error::TerminationUnsupported);
+        }
         if let Some((name, _)) = self
             .config
             .parameters
@@ -129,25 +196,103 @@ impl Solver {
         let mut sol_files_arg = OsString::from("SolFiles=");
         sol_files_arg.push(monitor.file_prefix());
         job.arguments.push(sol_files_arg);
+        let mut watch = self.config.terminate_when.clone().map(|rule| {
+            if self.config.parameter_value("DisplayInterval").is_none() {
+                job.arguments.push("DisplayInterval=1".into());
+            }
+            Watch {
+                rule,
+                started: Instant::now(),
+                log: LogReader::new(job.log_path()),
+                progress: Progress::default(),
+                fired: false,
+            }
+        });
         let child = job.spawn()?;
+        let process = Arc::new(Process::new(&child));
 
         let (sender, incumbents) = flume::unbounded();
-        let thread = thread::spawn(move || {
-            let signals = monitor.signal_sender();
-            let (output, monitored) = thread::scope(|scope| {
-                let monitor = scope.spawn(|| monitor.run(&job.low, sender));
-                let output = child.wait_with_output();
-                let _ = signals.send(Signal::SolverExited);
-                (output, monitor.join())
-            });
-            let mut solution = job.finish(output?)?;
-            solution.incumbent_error = match monitored {
-                Ok(result) => result.err().map(Arc::new),
-                Err(panic) => std::panic::resume_unwind(panic),
-            };
-            Ok(solution)
+        let thread = thread::spawn({
+            let process = process.clone();
+            move || {
+                let signals = monitor.signal_sender();
+                let (output, monitored) = thread::scope(|scope| {
+                    let monitored = scope
+                        .spawn(|| supervise(&monitor, &job.low, sender, watch.as_mut(), &process));
+                    let output = process.wait(child);
+                    let _ = signals.send(Signal::SolverExited);
+                    (output, monitored.join())
+                });
+                let mut solution = job.finish(output?)?;
+                solution.incumbent_error = match monitored {
+                    Ok(result) => result.err().map(Arc::new),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
+                solution.terminated_by_rule = watch.is_some_and(|watch| watch.fired)
+                    && solution.status == SolveStatus::Interrupted;
+                Ok(solution)
+            }
         });
-        Ok(SolveHandle { incumbents, thread })
+        Ok(SolveHandle {
+            incumbents,
+            process,
+            thread,
+        })
+    }
+}
+
+/// A termination rule and the progress it is checked against.
+struct Watch {
+    rule: TerminationRule,
+    started: Instant,
+    log: LogReader,
+    progress: Progress,
+    fired: bool,
+}
+impl Watch {
+    fn check(&mut self, process: &Process) {
+        if self.fired {
+            return;
+        }
+        if let Some(bound) = self.log.latest_bound() {
+            self.progress.bound = Some(bound);
+        }
+        self.progress.elapsed = self.started.elapsed();
+        if (self.rule)(&self.progress) {
+            self.fired = process.interrupt();
+        }
+    }
+}
+
+/// Forwards incumbents and checks the termination rule until the solver exits.
+/// Without a rule, stops early once the receiver is dropped.
+fn supervise(
+    monitor: &Monitor,
+    low: &LowModel,
+    incumbents: Sender<Incumbent>,
+    mut watch: Option<&mut Watch>,
+    process: &Process,
+) -> Result<()> {
+    let mut scanner = monitor.scanner(low);
+    let mut forwarding = true;
+    let mut error = None;
+    loop {
+        let exited = monitor.wait(watch.as_ref().map(|_| RULE_INTERVAL));
+        if error.is_none() {
+            let scanned = scanner.scan(exited, |incumbent| {
+                if let Some(watch) = watch.as_deref_mut() {
+                    watch.progress.objective = Some(incumbent.objective_value());
+                }
+                forwarding = forwarding && incumbents.send(incumbent).is_ok();
+            });
+            error = scanned.err();
+        }
+        if exited || (watch.is_none() && (error.is_some() || !forwarding)) {
+            return error.map_or(Ok(()), Err);
+        }
+        if let Some(watch) = watch.as_deref_mut() {
+            watch.check(process);
+        }
     }
 }
 
@@ -157,6 +302,7 @@ impl Solver {
 #[derive(Debug)]
 pub struct SolveHandle {
     incumbents: Receiver<Incumbent>,
+    process: Arc<Process>,
     thread: JoinHandle<Result<Solution>>,
 }
 impl SolveHandle {
@@ -164,6 +310,14 @@ impl SolveHandle {
     /// disconnects when the solver exits.
     pub fn incumbents(&self) -> &Receiver<Incumbent> {
         &self.incumbents
+    }
+    /// Asks the solver to stop, as Ctrl-C would. The solution then has status
+    /// [`SolveStatus::Interrupted`] and holds the best incumbent found. Returns
+    /// whether the request was sent, which fails once the solver has exited.
+    ///
+    /// Only supported on Unix; elsewhere this always returns `false`.
+    pub fn interrupt(&self) -> bool {
+        self.process.interrupt()
     }
     /// Blocks until the solve finishes. Unread incumbents are discarded unless
     /// the receiver was cloned.
@@ -232,6 +386,7 @@ pub struct Solution {
     stderr: String,
     work_directory: Option<PathBuf>,
     incumbent_error: Option<Arc<Error>>,
+    terminated_by_rule: bool,
 }
 impl Solution {
     pub fn status(&self) -> SolveStatus {
@@ -279,6 +434,11 @@ impl Solution {
     /// not affect the solution itself.
     pub fn incumbent_error(&self) -> Option<&Error> {
         self.incumbent_error.as_deref()
+    }
+    /// Whether the rule given to [`SolverConfig::terminate_when`] interrupted
+    /// the solve.
+    pub fn terminated_by_rule(&self) -> bool {
+        self.terminated_by_rule
     }
 }
 
@@ -331,6 +491,15 @@ impl Job {
             arguments,
             _temporary: temporary,
         })
+    }
+
+    /// Where `gurobi_cl` writes its log, relative to its working directory.
+    fn log_path(&self) -> Option<PathBuf> {
+        match self.config.parameter_value("LogFile") {
+            Some("") => None,
+            Some(path) => Some(self.directory.join(path)),
+            None => Some(self.directory.join("gurobi.log")),
+        }
     }
 
     fn spawn(&self) -> Result<Child> {
@@ -420,6 +589,7 @@ impl Job {
                 .is_some()
                 .then_some(self.directory),
             incumbent_error: None,
+            terminated_by_rule: false,
         })
     }
 }

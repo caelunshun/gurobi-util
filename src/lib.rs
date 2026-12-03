@@ -16,6 +16,8 @@ mod incumbent;
 mod lower;
 mod model;
 pub mod mps;
+mod process;
+mod progress;
 mod solver;
 
 pub use error::{Error, Result};
@@ -26,7 +28,8 @@ pub use model::{
     Constraint, ConstraintId, Model, Objective, ObjectiveId, ObjectiveSense, Relation, SosId,
     SosType, Var, VarType,
 };
-pub use solver::{Solution, SolveHandle, SolveStatus, Solver, SolverConfig};
+pub use progress::Progress;
+pub use solver::{Solution, SolveHandle, SolveStatus, Solver, SolverConfig, TerminationRule};
 
 pub(crate) use expr::{Comparison, Node};
 
